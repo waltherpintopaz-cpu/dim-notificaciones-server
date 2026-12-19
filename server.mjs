@@ -344,6 +344,28 @@ async function celularDeUsuario(sb, nombre) {
   return d.length >= 10 ? d : null;
 }
 
+// 19-dic: celulares de TODO el equipo del tecnico (mismo usuarios.grupo, ej. Franklin + Miguel):
+// el urgente de una orden les llega a los dos. Sin grupo -> solo el tecnico.
+async function celularesEquipo(sb, nombre) {
+  const target = norm(nombre);
+  if (!target) return [];
+  let r = await sb.from("usuarios").select("nombre,username,celular,activo,grupo");
+  if (r.error) r = await sb.from("usuarios").select("nombre,username,celular,activo");
+  if (r.error) { console.warn("Error leyendo celulares del equipo:", r.error.message); return []; }
+  const lista = (r.data || []).filter((x) => x.activo !== false);
+  const tec = lista.find((x) => norm(x.nombre) === target || norm(x.username) === target)
+    || lista.find((x) => norm(x.nombre) && (target.includes(norm(x.nombre)) || norm(x.nombre).includes(target)));
+  if (!tec) return [];
+  const grupo = String(tec.grupo || "").trim().toLowerCase();
+  const equipo = grupo ? lista.filter((x) => x === tec || String(x.grupo || "").trim().toLowerCase() === grupo) : [tec];
+  const cels = equipo.map((x) => {
+    const d = String(x.celular || "").replace(/\D/g, "");
+    if (!d) console.warn(`Urgente: ${x.nombre} (equipo de ${nombre}) no tiene celular registrado.`);
+    return d.length === 9 ? `51${d}` : d.length >= 10 ? d : null;
+  }).filter(Boolean);
+  return [...new Set(cels)];
+}
+
 // Alerta 🚨 URGENTE por WhatsApp, en las dos direcciones y en los dos chats:
 //   - escribe el TECNICO  -> grupo + numeros de la oficina (alertas_whatsapp_config,
 //                            con reglas de nodo privado si es chat de orden)
@@ -376,12 +398,13 @@ async function onChatUrgente(record = {}, ctx = {}, empresa = "dim") {
     if (cfg.aviso_tecnico_whatsapp === false) return;
     const tecnico = hilo || orden.tecnico || "";
     if (!tecnico || norm(tecnico) === norm(record.autor)) return;
-    const cel = await celularDeUsuario(emp.sb, tecnico);
-    if (!cel) {
+    // chat de una orden -> todo el equipo; chat tecnico (hilo personal) -> solo ese tecnico
+    const cels = hilo ? [await celularDeUsuario(emp.sb, tecnico)].filter(Boolean) : await celularesEquipo(emp.sb, tecnico);
+    if (!cels.length) {
       console.warn(`Urgente para ${tecnico} (${emp.nombre}): no tiene celular registrado.`);
       return;
     }
-    destinos = [cel];
+    destinos = cels;
   }
   if (!destinos.length) return;
 
@@ -479,10 +502,11 @@ async function onOrdenInsert(record = {}) {
   });
 
   if (tecnico) {
-    const tecId = await userIdPorNombre(tecnico);
-    const tecTokens = await tokensPorUserIds(tecId ? [tecId] : [], "ordenes");
+    // 19-dic: a todo el equipo del tecnico (mismo grupo, ej. Franklin + Miguel), no solo al asignado
+    const tecIds = await userIdsEquipo(tecnico);
+    const tecTokens = await tokensPorUserIds(tecIds, "ordenes");
     await enviarPush(tecTokens, {
-      title: "Se te asignó una orden",
+      title: tecIds.length > 1 ? `Nueva orden para tu equipo (${tecnico.split(/\s+/)[0]})` : "Se te asignó una orden",
       body: `${codigo} — ${cliente}`,
       data: { tipo: "orden_asignada", codigo },
     });
